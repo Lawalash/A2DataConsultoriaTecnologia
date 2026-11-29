@@ -1,6 +1,9 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { Loader2, Pause, Play, Plus, Send, Square, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Download, Loader2, Pause, Play, Plus, Send, Square, Trash2, Upload } from 'lucide-react';
 import { cockpitService } from '../../../services/cockpitService';
+
+const LS_MEDIA_KEY = 'a2_campaign_media_url';
+const LS_TEMPLATE_KEY = 'a2_campaign_template';
 
 const STATUS_META = {
   waiting: { label: 'Aguardando', tone: 'muted' },
@@ -16,25 +19,61 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let idSeq = 0;
 const nextId = () => `c${Date.now()}-${idSeq++}`;
 
-const parseContacts = (raw) =>
-  raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const idx = line.search(/[;\t]/);
-      if (idx === -1) return null;
-      const name = line.slice(0, idx).trim();
-      const phone = line.slice(idx + 1).trim();
-      if (!name || phone.replace(/\D/g, '').length < 10) return null;
-      return { id: nextId(), name, phone, status: 'waiting', error: '' };
-    })
-    .filter(Boolean);
+const normalizePhoneKey = (raw) => {
+  let digits = String(raw || '').replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('55') && (digits.length === 12 || digits.length === 13)) {
+    digits = digits.slice(2);
+  }
+  return digits;
+};
+
+const parseContacts = (raw, existingContacts = []) => {
+  const seen = new Set(existingContacts.map((c) => normalizePhoneKey(c.phone)).filter(Boolean));
+  const added = [];
+  let duplicates = 0;
+  let invalid = 0;
+
+  for (const line of raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+    const idx = line.search(/[;\t]/);
+    if (idx === -1) {
+      invalid += 1;
+      continue;
+    }
+    const name = line.slice(0, idx).trim();
+    const phone = line.slice(idx + 1).trim();
+    const key = normalizePhoneKey(phone);
+    if (!name || !/^[1-9]\d{9,10}$/.test(key)) {
+      invalid += 1;
+      continue;
+    }
+    if (seen.has(key)) {
+      duplicates += 1;
+      continue;
+    }
+    seen.add(key);
+    added.push({ id: nextId(), name, phone, status: 'waiting', error: '' });
+  }
+
+  return { added, duplicates, invalid };
+};
 
 const CampaignProspectingPanel = ({ onNotify }) => {
-  const [mediaUrl, setMediaUrl] = useState('');
+  const [mediaUrl, setMediaUrl] = useState(() => {
+    try {
+      return localStorage.getItem(LS_MEDIA_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   const [uploading, setUploading] = useState(false);
-  const [template, setTemplate] = useState(DEFAULT_TEMPLATE);
+  const [template, setTemplate] = useState(() => {
+    try {
+      return localStorage.getItem(LS_TEMPLATE_KEY) || DEFAULT_TEMPLATE;
+    } catch {
+      return DEFAULT_TEMPLATE;
+    }
+  });
   const [rawContacts, setRawContacts] = useState('');
   const [contacts, setContacts] = useState([]);
   const [minDelay, setMinDelay] = useState(25);
@@ -45,6 +84,22 @@ const CampaignProspectingPanel = ({ onNotify }) => {
 
   const pausedRef = useRef(false);
   const cancelRef = useRef(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_MEDIA_KEY, mediaUrl);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [mediaUrl]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_TEMPLATE_KEY, template);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [template]);
 
   const updateContact = (id, patch) =>
     setContacts((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
@@ -85,26 +140,61 @@ const CampaignProspectingPanel = ({ onNotify }) => {
   };
 
   const handleImport = () => {
-    const parsed = parseContacts(rawContacts);
-    if (parsed.length === 0) {
-      onNotify('Nenhuma linha válida. Use o formato: Nome do Studio; 83999999999', 'warning');
+    const { added, duplicates, invalid } = parseContacts(rawContacts, contacts);
+    if (added.length === 0) {
+      onNotify(
+        duplicates > 0
+          ? `${duplicates} duplicado(s) e ${invalid} inválido(s). Use: Nome do Studio; 83999999999`
+          : 'Nenhuma linha válida. Use o formato: Nome do Studio; 83999999999',
+        'warning',
+      );
       return;
     }
-    setContacts((prev) => [...prev, ...parsed]);
+    setContacts((prev) => [...prev, ...added]);
     setRawContacts('');
-    onNotify(`${parsed.length} contato(s) adicionado(s).`, 'success');
+    onNotify(
+      `${added.length} válido(s) · ${duplicates} duplicado(s) · ${invalid} inválido(s).`,
+      'success',
+    );
+  };
+
+  const handleExportReport = () => {
+    if (contacts.length === 0) return;
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      mode: mediaUrl.trim() ? 'video_caption' : 'text_only',
+      stats,
+      contacts: contacts.map(({ name, phone, status, error }) => ({ name, phone, status, error })),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `relatorio-campanha-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    onNotify('Relatório JSON exportado.', 'success');
   };
 
   const sendOne = async (contact) => {
     updateContact(contact.id, { status: 'sending', error: '' });
     try {
-      await cockpitService.sendCampaignMedia({
-        number: contact.phone,
-        mediaUrl,
-        caption: renderCaption(contact.name),
-        fileName: 'apresentacao-a2data.mp4',
-        contactName: contact.name,
-      });
+      const text = renderCaption(contact.name);
+      if (mediaUrl.trim()) {
+        await cockpitService.sendCampaignMedia({
+          number: contact.phone,
+          mediaUrl: mediaUrl.trim(),
+          caption: text,
+          fileName: 'apresentacao-a2data.mp4',
+          contactName: contact.name,
+        });
+      } else {
+        await cockpitService.sendCampaignText({
+          number: contact.phone,
+          text,
+          contactName: contact.name,
+        });
+      }
       updateContact(contact.id, { status: 'sent' });
       return true;
     } catch (err) {
@@ -114,8 +204,8 @@ const CampaignProspectingPanel = ({ onNotify }) => {
   };
 
   const ensureReady = () => {
-    if (!mediaUrl.trim()) {
-      onNotify('Informe ou envie o vídeo antes de disparar.', 'warning');
+    if (mediaUrl.trim() && !/^https:\/\//i.test(mediaUrl.trim())) {
+      onNotify('A URL do vídeo deve usar HTTPS (ou deixe vazio para enviar só texto).', 'warning');
       return false;
     }
     if (!template.trim()) {
@@ -257,6 +347,16 @@ const CampaignProspectingPanel = ({ onNotify }) => {
             <Plus size={15} />
             <span>Linha vazia</span>
           </button>
+          {contacts.length > 0 && (
+            <button
+              type="button"
+              className="cockpit-btn cockpit-btn--ghost cockpit-btn--sm"
+              onClick={handleExportReport}
+            >
+              <Download size={15} />
+              <span>Exportar Relatório</span>
+            </button>
+          )}
           {contacts.length > 0 && !running && (
             <button
               type="button"

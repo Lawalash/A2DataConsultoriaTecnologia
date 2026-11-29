@@ -328,6 +328,21 @@ export const cockpitService = {
     });
   },
 
+  sendCampaignText({ number, text, contactName }) {
+    return invokeEdgeFunction('admin-billing-notify', {
+      action: 'send_campaign_text',
+      number,
+      text,
+      contact_name: contactName,
+    });
+  },
+
+  getVpsTelemetry() {
+    return invokeEdgeFunctionStatus('admin-billing-notify', {
+      action: 'get_vps_telemetry',
+    });
+  },
+
   getEvolutionQrCode() {
     return invokeEdgeFunctionStatus('admin-billing-notify', {
       action: 'get_qr_code',

@@ -2,6 +2,7 @@ import { corsHeaders, jsonResponse } from '../_shared/cors.ts';
 import { AdminAuthError, requireMasterAdmin } from '../_shared/adminAuth.ts';
 import {
   checkEvolutionInstance,
+  fetchEvolutionInstances,
   getEvolutionQrCode,
   sendEvolutionMedia,
   sendEvolutionText,
@@ -10,10 +11,17 @@ import {
 type TemplateKey = 'd_minus_3' | 'due_today' | 'block_notice' | 'custom';
 
 interface NotifyPayload {
-  action?: 'send' | 'check_instance' | 'get_qr_code' | 'send_campaign_media';
+  action?:
+    | 'send'
+    | 'check_instance'
+    | 'get_qr_code'
+    | 'send_campaign_media'
+    | 'send_campaign_text'
+    | 'get_vps_telemetry';
   number?: string;
   media_url?: string;
   caption?: string;
+  text?: string;
   file_name?: string;
   contact_name?: string;
   project_id?: string;
@@ -61,6 +69,127 @@ function renderMessage(
     .replaceAll('{{reason}}', vars.reason);
 }
 
+async function fetchVpsHostStats(): Promise<{
+  host: Record<string, unknown> | null;
+  containers: Array<Record<string, unknown>>;
+  hostError?: string;
+}> {
+  const url = (Deno.env.get('VPS_METRICS_URL') ?? '').trim();
+  const token = (Deno.env.get('VPS_METRICS_TOKEN') ?? '').trim();
+  if (!url || !token) {
+    return {
+      host: null,
+      containers: [],
+      hostError: 'Secrets VPS_METRICS_URL ou VPS_METRICS_TOKEN não configuradas.',
+    };
+  }
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!res.ok) {
+      return { host: null, containers: [], hostError: `Monitor HTTP ${res.status}` };
+    }
+    const data = (await res.json()) as Record<string, unknown>;
+    if (!data?.ok) {
+      return {
+        host: null,
+        containers: [],
+        hostError: typeof data?.error === 'string' ? data.error : 'Monitor indisponível',
+      };
+    }
+    const { containers, ...host } = data;
+    return {
+      host,
+      containers: Array.isArray(containers) ? (containers as Array<Record<string, unknown>>) : [],
+    };
+  } catch (err) {
+    return {
+      host: null,
+      containers: [],
+      hostError: err instanceof Error ? err.message : 'Falha ao consultar VPS monitor',
+    };
+  }
+}
+
+function buildDailyAnalytics(
+  rows: Array<{ created_at: string; action_type: string; status: string }>,
+) {
+  const days: Array<{
+    date: string;
+    label: string;
+    billing_sent: number;
+    billing_error: number;
+    campaign_sent: number;
+    campaign_error: number;
+  }> = [];
+
+  const byDate = new Map<string, (typeof days)[number]>();
+  const now = new Date();
+  for (let i = 13; i >= 0; i -= 1) {
+    const d = new Date(now.getTime() - i * 86_400_000);
+    const key = d.toISOString().slice(0, 10);
+    const label = `${key.slice(8, 10)}/${key.slice(5, 7)}`;
+    const entry = {
+      date: key,
+      label,
+      billing_sent: 0,
+      billing_error: 0,
+      campaign_sent: 0,
+      campaign_error: 0,
+    };
+    days.push(entry);
+    byDate.set(key, entry);
+  }
+
+  let billingSent = 0;
+  let billingError = 0;
+  let campaignSent = 0;
+  let campaignError = 0;
+
+  for (const row of rows) {
+    const dateKey = String(row.created_at ?? '').slice(0, 10);
+    const bucket = byDate.get(dateKey);
+    const isSent = row.status === 'sent' || row.status === 'executed';
+    const isErr = row.status === 'failed';
+    const isCampaign = row.action_type === 'whatsapp_campaign';
+    const isBilling =
+      row.action_type === 'whatsapp_d3' ||
+      row.action_type === 'whatsapp_due' ||
+      row.action_type === 'whatsapp_block' ||
+      row.action_type === 'whatsapp_custom';
+
+    if (isCampaign) {
+      if (isSent) campaignSent += 1;
+      if (isErr) campaignError += 1;
+      if (bucket) {
+        if (isSent) bucket.campaign_sent += 1;
+        if (isErr) bucket.campaign_error += 1;
+      }
+    } else if (isBilling) {
+      if (isSent) billingSent += 1;
+      if (isErr) billingError += 1;
+      if (bucket) {
+        if (isSent) bucket.billing_sent += 1;
+        if (isErr) bucket.billing_error += 1;
+      }
+    }
+  }
+
+  return {
+    days,
+    totals: {
+      billing_sent: billingSent,
+      billing_error: billingError,
+      campaign_sent: campaignSent,
+      campaign_error: campaignError,
+    },
+  };
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders });
@@ -78,12 +207,48 @@ Deno.serve(async (req: Request) => {
       return jsonResponse(status, 200);
     }
 
+    if (body?.action === 'get_qr_code') {
+      const qr = await getEvolutionQrCode();
+      return jsonResponse(qr, 200);
+    }
+
+    if (body?.action === 'get_vps_telemetry') {
+      const sinceIso = new Date(Date.now() - 14 * 86_400_000).toISOString();
+      const [vps, instances, logsRes] = await Promise.all([
+        fetchVpsHostStats(),
+        fetchEvolutionInstances(),
+        adminClient
+          .from('a2_billing_logs')
+          .select('created_at, action_type, status')
+          .gte('created_at', sinceIso)
+          .order('created_at', { ascending: true })
+          .limit(2000),
+      ]);
+
+      const { days, totals } = buildDailyAnalytics(
+        (logsRes.data ?? []) as Array<{ created_at: string; action_type: string; status: string }>,
+      );
+
+      return jsonResponse(
+        {
+          ok: true,
+          host: vps.host,
+          containers: vps.containers,
+          hostError: vps.hostError ?? null,
+          instances,
+          analytics: days,
+          totals,
+        },
+        200,
+      );
+    }
+
     if (body?.action === 'send_campaign_media') {
       const number = (body.number ?? '').trim();
       const mediaUrl = (body.media_url ?? '').trim();
       const caption = (body.caption ?? '').trim();
       if (!number || !mediaUrl) {
-        return jsonResponse({ ok: false, error: 'Campos obrigat�rios: number e media_url.' }, 400);
+        return jsonResponse({ ok: false, error: 'Campos obrigatórios: number e media_url.' }, 400);
       }
 
       const res = await sendEvolutionMedia({
@@ -109,16 +274,47 @@ Deno.serve(async (req: Request) => {
 
       if (!res.ok) {
         return jsonResponse(
-          { ok: false, error: res.error || 'Falha ao enviar m�dia.' },
+          { ok: false, error: res.error || 'Falha ao enviar mídia.' },
           res.skipped ? 422 : 502,
         );
       }
       return jsonResponse({ ok: true, status: 'sent', messageId: res.messageId ?? null });
     }
 
-    if (body?.action === 'get_qr_code') {
-      const qr = await getEvolutionQrCode();
-      return jsonResponse(qr, 200);
+    if (body?.action === 'send_campaign_text') {
+      const number = (body.number ?? '').trim();
+      const text = (body.text ?? '').trim();
+      if (!number || !text) {
+        return jsonResponse({ ok: false, error: 'Campos obrigatórios: number e text.' }, 400);
+      }
+
+      const res = await sendEvolutionText({
+        to: number,
+        text,
+        linkPreview: false,
+      });
+
+      await adminClient.from('a2_billing_logs').insert({
+        project_id: null,
+        client_id: null,
+        action_type: 'whatsapp_campaign',
+        channel: 'whatsapp',
+        recipient_whatsapp: number,
+        message_preview: text.slice(0, 500),
+        status: res.ok ? 'sent' : res.skipped ? 'skipped' : 'failed',
+        external_message_id: res.messageId ?? null,
+        error_detail: res.error ?? null,
+        metadata: { contact_name: body.contact_name ?? null, mode: 'text_only' },
+        executed_by: user.id,
+      });
+
+      if (!res.ok) {
+        return jsonResponse(
+          { ok: false, error: res.error || 'Falha ao enviar mensagem.' },
+          res.skipped ? 422 : 502,
+        );
+      }
+      return jsonResponse({ ok: true, status: 'sent', messageId: res.messageId ?? null });
     }
 
     if (!body?.client_id || !body?.project_id) {

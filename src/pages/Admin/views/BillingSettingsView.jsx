@@ -19,6 +19,14 @@ import {
   renderTemplatePreview,
 } from '../../../services/cockpitService';
 import CampaignProspectingPanel from './CampaignProspectingPanel';
+import VpsMonitorPanel from './VpsMonitorPanel';
+
+const SUBTABS = [
+  { id: 'infra', label: 'Infraestrutura & Análise' },
+  { id: 'billing', label: 'Conexão & Avisos de Cobrança' },
+  { id: 'campaign', label: 'Prospecção WhatsApp' },
+  { id: 'logs', label: 'Logs & Auditoria' },
+];
 
 const TEMPLATE_VARIABLES = [
   '{{client_name}}',
@@ -33,12 +41,14 @@ const ACTION_LABELS = {
   whatsapp_due: 'WhatsApp Vencimento',
   whatsapp_block: 'WhatsApp Bloqueio',
   whatsapp_custom: 'WhatsApp Custom',
+  whatsapp_campaign: 'Prospecção WhatsApp',
   system_block: 'Bloqueio Sistema',
   system_unblock: 'Desbloqueio Sistema',
   health_check: 'Health Check',
 };
 
 const BillingSettingsView = ({ projects, clients, templates, logs, onRefresh, onNotify }) => {
+  const [activeTab, setActiveTab] = useState('infra');
   const [drafts, setDrafts] = useState({});
   const [savingKey, setSavingKey] = useState(null);
   const [evolutionStatus, setEvolutionStatus] = useState(null);
@@ -208,8 +218,25 @@ const BillingSettingsView = ({ projects, clients, templates, logs, onRefresh, on
         </div>
       </header>
 
-      {/* Evolution API Connection Card */}
-      <div className="cockpit-evolution-bar">
+      <div className="cockpit-subtabs">
+        {SUBTABS.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            className={`cockpit-chip ${activeTab === tab.id ? 'cockpit-chip--active' : ''}`}
+            onClick={() => setActiveTab(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {activeTab === 'infra' && <VpsMonitorPanel onNotify={onNotify} />}
+
+      {activeTab === 'billing' && (
+        <>
+          {/* Evolution API Connection Card */}
+          <div className="cockpit-evolution-bar">
         <div className="cockpit-evolution-bar__info">
           <div className="cockpit-evolution-bar__icon">
             <Bot size={22} />
@@ -258,8 +285,6 @@ const BillingSettingsView = ({ projects, clients, templates, logs, onRefresh, on
           </button>
         </div>
       </div>
-
-      <CampaignProspectingPanel onNotify={onNotify} />
 
       {/* Templates Editor */}
       <section className="cockpit__section">
@@ -349,8 +374,12 @@ const BillingSettingsView = ({ projects, clients, templates, logs, onRefresh, on
           })}
         </div>
       </section>
+        </>
+      )}
 
-      {/* Logs de Cobrança & Ações */}
+      {activeTab === 'campaign' && <CampaignProspectingPanel onNotify={onNotify} />}
+
+      {activeTab === 'logs' && (
       <section className="cockpit__section">
         <div className="cockpit__section-head">
           <h2>Logs de Cobrança & Ações Remotas ({filteredLogs.length})</h2>
@@ -449,6 +478,7 @@ const BillingSettingsView = ({ projects, clients, templates, logs, onRefresh, on
           </table>
         </div>
       </section>
+      )}
 
       {/* Modal: Conectar / QR Code Evolution API */}
       {qrModalOpen && (

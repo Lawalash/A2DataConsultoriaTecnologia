@@ -283,19 +283,19 @@ export async function sendEvolutionMedia(params: {
     return {
       ok: false,
       skipped: true,
-      error: 'Secrets EVOLUTION_API_URL, EVOLUTION_API_KEY ou EVOLUTION_INSTANCE_NAME n„o configuradas.',
+      error: 'Secrets EVOLUTION_API_URL, EVOLUTION_API_KEY ou EVOLUTION_INSTANCE_NAME n√£o configuradas.',
     };
   }
 
   if (!/^https:\/\//i.test(params.mediaUrl)) {
-    return { ok: false, error: 'A URL da mÌdia deve usar HTTPS.' };
+    return { ok: false, error: 'A URL da m√≠dia deve usar HTTPS.' };
   }
 
   let number: string;
   try {
     number = normalizeEvolutionDigits(params.number);
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Telefone inv·lido' };
+    return { ok: false, error: err instanceof Error ? err.message : 'Telefone inv√°lido' };
   }
 
   try {
@@ -336,6 +336,42 @@ export async function sendEvolutionMedia(params: {
       null;
     return { ok: true, messageId };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Falha ao enviar mÌdia' };
+    return { ok: false, error: err instanceof Error ? err.message : 'Falha ao enviar m√≠dia' };
+  }
+}
+
+export async function fetchEvolutionInstances(): Promise<
+  Array<{ name: string; state: string }>
+> {
+  const cfg = getEvolutionConfig();
+  if (!cfg.baseUrl || !cfg.apiKey) return [];
+
+  try {
+    const response = await fetch(`${cfg.baseUrl}/instance/fetchInstances`, {
+      method: 'GET',
+      headers: { apikey: cfg.apiKey },
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!response.ok) return [];
+    const data = await response.json().catch(() => []);
+    if (!Array.isArray(data)) return [];
+
+    return data
+      .map((item: Record<string, unknown>) => {
+        const inst = item?.instance as Record<string, unknown> | undefined;
+        const name =
+          (typeof item?.name === 'string' && item.name) ||
+          (typeof inst?.instanceName === 'string' && inst.instanceName) ||
+          '';
+        const state =
+          (typeof item?.connectionStatus === 'string' && item.connectionStatus) ||
+          (typeof inst?.state === 'string' && inst.state) ||
+          (typeof inst?.status === 'string' && inst.status) ||
+          'unknown';
+        return { name, state };
+      })
+      .filter((x) => Boolean(x.name));
+  } catch {
+    return [];
   }
 }
