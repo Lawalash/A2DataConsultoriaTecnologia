@@ -181,6 +181,8 @@ const ProjectDetailView = ({
     e.preventDefault();
     setSavingClient(true);
     try {
+      const nextBlocked = clientForm.payment_status === 'blocked';
+      const wasBlocked = editingClient?.payment_status === 'blocked';
       await cockpitService.saveClient(
         {
           project_id: project.id,
@@ -189,11 +191,19 @@ const ProjectDetailView = ({
           monthly_fee_cents: parseBRLToCents(clientForm.monthly_fee_brl),
           due_day: clientForm.due_day,
           payment_status: clientForm.payment_status,
-          is_system_blocked: clientForm.payment_status === 'blocked',
+          is_system_blocked: nextBlocked,
           notes: clientForm.notes,
         },
         editingClient?.id || null,
       );
+      if (project.integration_type === 'supabase' && nextBlocked !== wasBlocked && (nextBlocked || project.is_system_blocked)) {
+        await cockpitService.toggleProjectBlock({
+          projectId: project.id,
+          blocked: nextBlocked,
+          reason: nextBlocked ? 'Pendência financeira junto à A2 Data' : '',
+          clientId: editingClient?.id,
+        });
+      }
       setClientModalOpen(false);
       await onRefresh();
       onNotify(
@@ -221,6 +231,17 @@ const ProjectDetailView = ({
   const handleQuickPaymentStatus = async (cli, nextStatus) => {
     try {
       await cockpitService.updateClientStatus(cli.id, nextStatus);
+      const shouldSyncBlock =
+        project.integration_type === 'supabase' &&
+        (nextStatus === 'blocked' || (cli.payment_status === 'blocked' && nextStatus === 'active'));
+      if (shouldSyncBlock) {
+        await cockpitService.toggleProjectBlock({
+          projectId: project.id,
+          blocked: nextStatus === 'blocked',
+          reason: nextStatus === 'blocked' ? 'Pendência financeira junto à A2 Data' : '',
+          clientId: cli.id,
+        });
+      }
       await onRefresh();
       onNotify(`Status financeiro de ${cli.name} atualizado.`, 'success');
     } catch (err) {
